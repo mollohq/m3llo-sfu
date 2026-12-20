@@ -181,17 +181,24 @@ type StreamRelaySizeBuckets struct {
 }
 
 type StreamRelaySnapshot struct {
-	MediaInPackets         int64
-	MediaInBytes           int64
-	MediaForwardAttempts   int64
-	MediaForwardedPackets  int64
-	MediaForwardedBytes    int64
-	MediaDroppedPackets    int64
-	MediaDroppedBytes      int64
-	ControlInPackets       int64
-	ControlInBytes         int64
-	ControlForwarded       int64
-	ControlDropped         int64
+	MediaInPackets        int64
+	MediaInBytes          int64
+	MediaForwardAttempts  int64
+	MediaForwardedPackets int64
+	MediaForwardedBytes   int64
+	MediaDroppedPackets   int64
+	MediaDroppedBytes     int64
+	ControlInPackets      int64
+	ControlInBytes        int64
+	ControlForwarded      int64
+	ControlDropped        int64
+	// ControlHost* count the host's control messages to the viewers
+	// (ControlIn*, ControlForwarded and ControlDropped count the viewers'
+	// messages to the host).
+	ControlHostInPackets   int64
+	ControlHostForwarded   int64
+	ControlHostDropped     int64
+	ControlHostOversize    int64
 	KeyframeLikeMessages   int64
 	MaxMediaMessageBytes   int64
 	SizeBuckets            StreamRelaySizeBuckets
@@ -1839,6 +1846,11 @@ func ingressLossPct(snapshot StreamRelaySnapshot) float64 {
 	}
 	return float64(snapshot.RTPIngressLost) / float64(snapshot.RTPIngressExpected) * 100
 }
+
+// maxHostControlMessageBytes is the largest host control message that the
+// SFU forwards and keeps: a cursor message with the largest shape (128 x 128
+// RGBA): 12 header bytes, w u16, h u16, then w*h*4 bytes.
+const maxHostControlMessageBytes = 12 + 4 + 128*128*4
 
 // controlPong is the answer to a control-channel ping: the same text with
 // "ping" turned into "pong" (`{"type":"ping","ts":N}`, libmello

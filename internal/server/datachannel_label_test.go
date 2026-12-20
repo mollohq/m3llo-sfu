@@ -22,9 +22,23 @@ func dataChannelTestClient(t *testing.T, s *Server, voice bool) (control, audio,
 // role ("viewer" or "host"; a host sends video).
 func dataChannelTestClientAs(t *testing.T, s *Server, voice bool, role string) (control, audio, media *webrtc.DataChannel) {
 	t.Helper()
+	control, audio, media, _ = dataChannelTestClientIn(t, s, voice, "dc-labels", role, role, nil)
+	return control, audio, media
+}
+
+// dataChannelTestClientIn is dataChannelTestClientAs for a stream member
+// user of sessionID. onControl, when not nil, gets the messages of the
+// control channel from the moment it opens. It also returns the SFU peer.
+func dataChannelTestClientIn(
+	t *testing.T,
+	s *Server,
+	voice bool,
+	sessionID, user, role string,
+	onControl func(webrtc.DataChannelMessage),
+) (control, audio, media *webrtc.DataChannel, peer *Peer) {
+	t.Helper()
 	api := newTestAPI()
 	probe := newWSProbe(t)
-	var peer *Peer
 	var claims *auth.Claims
 	if voice {
 		peer = NewPeer("member", "member", probe.server, s.Logger)
@@ -32,9 +46,9 @@ func dataChannelTestClientAs(t *testing.T, s *Server, voice bool, role string) (
 		join, _ := json.Marshal(JoinVoiceData{CrewID: "crew", ChannelID: "ch"})
 		s.handleJoinVoice(peer, claims, SignalingMessage{Type: "join_voice", Data: join})
 	} else {
-		peer = NewPeer(role, role, probe.server, s.Logger)
-		claims = &auth.Claims{UserID: role, Type: "stream"}
-		join, _ := json.Marshal(JoinStreamData{SessionID: "dc-labels", Role: role})
+		peer = NewPeer(user, role, probe.server, s.Logger)
+		claims = &auth.Claims{UserID: user, Type: "stream"}
+		join, _ := json.Marshal(JoinStreamData{SessionID: sessionID, Role: role})
 		s.handleJoinStream(peer, claims, SignalingMessage{Type: "join_stream", Data: join})
 	}
 	waitFor(t, "joined", func() bool { return probe.count("joined") == 1 })
@@ -72,6 +86,9 @@ func dataChannelTestClientAs(t *testing.T, s *Server, voice bool, role string) (
 	control, err = pc.CreateDataChannel("control", nil)
 	if err != nil {
 		t.Fatalf("control channel: %v", err)
+	}
+	if onControl != nil {
+		control.OnMessage(onControl)
 	}
 	unordered := false
 	retransmits := uint16(0)
@@ -115,7 +132,7 @@ func dataChannelTestClientAs(t *testing.T, s *Server, voice bool, role string) (
 		}
 		return pc.ConnectionState() == webrtc.PeerConnectionStateConnected
 	})
-	return control, audio, media
+	return control, audio, media, peer
 }
 
 // The SFU keeps "control" and closes every other label. A legacy "audio"
