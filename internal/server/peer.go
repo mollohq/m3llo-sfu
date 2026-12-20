@@ -446,25 +446,52 @@ func (p *Peer) SendMedia(data []byte) bool {
 // SendControl sends a control packet via the reliable DataChannel.
 // Returns true only when the packet is handed to Pion for delivery.
 func (p *Peer) SendControl(data []byte) bool {
-	sent, _ := p.sendControl(data)
-	return sent
-}
-
-// sendControl is SendControl with the error of the Pion send. The error is
-// nil when the channel is absent or not open.
-func (p *Peer) sendControl(data []byte) (bool, error) {
 	p.pcMu.RLock()
 	defer p.pcMu.RUnlock()
 	dc := p.ControlChannel
 	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
-		return false, nil
+		return false
 	}
 	if err := dc.Send(data); err != nil {
-		return false, err
+		return false
 	}
 	p.PacketsSent.Add(1)
 	p.BytesSent.Add(int64(len(data)))
-	return true, nil
+	return true
+}
+
+// controlSendResult is the outcome of sendControlBounded.
+type controlSendResult int
+
+const (
+	controlSent       controlSendResult = iota
+	controlNotOpen                      // absent, not open, or not the wanted channel
+	controlBufferFull                   // the send would pass maxSendBufferBytes
+	controlSendFailed                   // Pion refused the send (err is set)
+)
+
+// sendControlBounded sends data on the control channel, as SendControl,
+// with the per-peer buffer limit of SendMedia: a send that would take the
+// channel's buffered amount over maxSendBufferBytes is skipped. Pion
+// buffers a send without a bound, so a stalled viewer would otherwise
+// collect every host control message. When want is not nil, the send goes
+// only to that channel and only while it is the current one.
+func (p *Peer) sendControlBounded(data []byte, want *webrtc.DataChannel) (controlSendResult, error) {
+	p.pcMu.RLock()
+	defer p.pcMu.RUnlock()
+	dc := p.ControlChannel
+	if dc == nil || (want != nil && dc != want) || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return controlNotOpen, nil
+	}
+	if dc.BufferedAmount()+uint64(len(data)) > maxSendBufferBytes {
+		return controlBufferFull, nil
+	}
+	if err := dc.Send(data); err != nil {
+		return controlSendFailed, err
+	}
+	p.PacketsSent.Add(1)
+	p.BytesSent.Add(int64(len(data)))
+	return controlSent, nil
 }
 
 // signalingWriteTimeout bounds one signaling write. A peer whose socket

@@ -648,10 +648,10 @@ on `control`. The SFU sends each one to every viewer of the session.
 |---|---|
 | What goes to the viewers | Each binary message from the current host connection. The SFU is a relay: a message outside the `0x04` family goes too. Host text (a `ping`) does not go to the viewers |
 | Size limit | A host message over `maxHostControlMessageBytes` (65552 bytes, the largest cursor message) is dropped. It is not forwarded and not kept. The SFU counts it in `control_host_oversize` and logs `stream_host_control_oversize` (sampled) |
-| Slow or closed viewer | The SFU sends to each viewer with a non-blocking send. A viewer with no open channel does not stop the delivery to the others. No session lock is held during the sends |
-| Failed send | The SFU counts it in `control_host_dropped`. When Pion refuses a send on an open channel, the SFU logs `stream_host_control_send_failed` (sampled), with the size and the error |
+| Slow or closed viewer | Pion queues each send and does not wait for the network. Its queue has no limit, so the SFU sets one: when the viewer's control channel has buffered bytes plus the message over 2 MiB (`maxSendBufferBytes`, as for `SendMedia`), the SFU skips the send to that viewer. A viewer with no open channel or a full buffer does not stop the delivery to the others. No session lock is held during the sends. A full control buffer does not count toward the slow-peer ejection |
+| Failed send | The SFU counts each skipped or failed send in `control_host_dropped`. For a full buffer it logs `stream_host_control_buffer_full` (sampled). When Pion refuses a send on an open channel, it logs `stream_host_control_send_failed` (sampled), with the size and the error. A viewer that missed a message can keep an old state until the next message of that kind |
 | Last state | The session keeps the last host message of each kind: pause v1, pause v2, rung, idle, the last cursor message with a shape, and the last cursor message |
-| Replay | When a viewer's control channel opens (Pion `OnOpen`), the SFU sends the kept messages in this order: pause v1, pause v2, rung, idle, cursor shape, cursor. It skips the cursor when it is the same message as the shape. It sends only the kinds that it has. A viewer gets one replay for each control channel |
+| Replay | When a viewer's control channel opens (Pion `OnOpen`), the SFU sends the kept messages in this order: pause v1, pause v2, rung, idle, cursor shape, cursor. It skips the cursor when it is the same message as the shape. It sends only the kinds that it has. A viewer gets one replay for each control channel. The replay goes only on the channel that opened, and only while it is the viewer's current control channel. The same 2 MiB limit applies |
 | Replay and live messages | A per-viewer lock covers the read of the last state and the replay sends. Each live send to that viewer takes the same lock. A live message that the SFU keeps before the read is in the replay. A live message that the SFU keeps after the read goes after the replay. So the last message of each kind that a viewer gets is the newest. A viewer can get the newest message of a kind two times |
 | Owner | The last state belongs to one host instance. The SFU clears it when the host leaves and when a new host joins or replaces it. A message from a stale host connection is ignored and not kept |
 
@@ -962,7 +962,7 @@ Stream-session detail (`/admin/api/session/{id}`) additionally exposes:
   | `control_forwarded`, `control_dropped` | Viewer messages sent to the host, and not sent (no host or no open host channel) |
   | `control_host_in_packets` | Binary messages from the host |
   | `control_host_forwarded` | Host messages sent to a viewer, one for each viewer, replay included |
-  | `control_host_dropped` | Host messages not sent to a viewer: no open channel, or Pion refused the send |
+  | `control_host_dropped` | Host messages not sent to a viewer: no open channel, a full buffer (buffered bytes plus the message over 2 MiB), or Pion refused the send |
   | `control_host_oversize` | Host messages over the size limit (65552 bytes), dropped (§6.1) |
 
 `/admin/api/logs` reads the in-memory ring (10 000 entries) with the filters

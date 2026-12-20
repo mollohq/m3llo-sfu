@@ -1561,7 +1561,7 @@ func (s *StreamSession) fanOutHostControl(
 
 	for _, viewer := range s.viewers.Snapshot() {
 		viewer.streamControlMu.Lock()
-		s.sendHostControl(viewer, data)
+		s.sendHostControl(viewer, data, nil)
 		viewer.streamControlMu.Unlock()
 	}
 }
@@ -1587,7 +1587,10 @@ func (s *StreamSession) replayHostControl(
 	}
 	viewer.streamControlMu.Lock()
 	defer viewer.streamControlMu.Unlock()
-	if viewer.replayedControl == control ||
+	viewer.pcMu.RLock()
+	current := viewer.ControlChannel
+	viewer.pcMu.RUnlock()
+	if viewer.replayedControl == control || current != control ||
 		!viewer.isCurrentConnectionSession(pc, pcGeneration, s, sessionGeneration) {
 		return
 	}
@@ -1595,25 +1598,29 @@ func (s *StreamSession) replayHostControl(
 	s.hostControlMu.Lock()
 	messages := s.hostControl.replay()
 	s.hostControlMu.Unlock()
+	// The replay goes only on control. A newer control channel of the
+	// viewer gets its own replay; this one then sends nothing.
 	for _, m := range messages {
-		s.sendHostControl(viewer, m)
+		s.sendHostControl(viewer, m, control)
 	}
 }
 
-// sendHostControl sends one host message to viewer and counts it. Call it
-// with viewer.streamControlMu held.
-func (s *StreamSession) sendHostControl(viewer *Peer, data []byte) {
-	sent, err := viewer.sendControl(data)
-	if sent {
+// sendHostControl sends one host message to viewer (on want only, when
+// not nil) and counts it. Call it with viewer.streamControlMu held.
+func (s *StreamSession) sendHostControl(viewer *Peer, data []byte, want *webrtc.DataChannel) {
+	result, err := viewer.sendControlBounded(data, want)
+	switch result {
+	case controlSent:
 		s.controlHostForwarded.Add(1)
 		return
-	}
-	s.controlHostDropped.Add(1)
-	if err != nil {
+	case controlBufferFull:
+		s.logHostControl("stream_host_control_buffer_full", viewer, len(data), nil)
+	case controlSendFailed:
 		// An open channel refused the message, for example over the
 		// viewer's SCTP max message size (01-SFU.md §6.1).
 		s.logHostControl("stream_host_control_send_failed", viewer, len(data), err)
 	}
+	s.controlHostDropped.Add(1)
 }
 
 func (s *StreamSession) logHostControl(event string, peer *Peer, size int, err error) {
