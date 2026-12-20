@@ -22,20 +22,21 @@ func dataChannelTestClient(t *testing.T, s *Server, voice bool) (control, audio,
 // role ("viewer" or "host"; a host sends video).
 func dataChannelTestClientAs(t *testing.T, s *Server, voice bool, role string) (control, audio, media *webrtc.DataChannel) {
 	t.Helper()
-	control, audio, media, _ = dataChannelTestClientIn(t, s, voice, "dc-labels", role, role, nil)
+	control, audio, media, _, _ = dataChannelTestClientIn(t, s, voice, "dc-labels", role, role, nil)
 	return control, audio, media
 }
 
 // dataChannelTestClientIn is dataChannelTestClientAs for a stream member
 // user of sessionID. onControl, when not nil, gets the messages of the
-// control channel from the moment it opens. It also returns the SFU peer.
+// control channel from the moment it opens. It also returns the SFU peer
+// and the client PeerConnection.
 func dataChannelTestClientIn(
 	t *testing.T,
 	s *Server,
 	voice bool,
 	sessionID, user, role string,
 	onControl func(webrtc.DataChannelMessage),
-) (control, audio, media *webrtc.DataChannel, peer *Peer) {
+) (control, audio, media *webrtc.DataChannel, peer *Peer, pc *webrtc.PeerConnection) {
 	t.Helper()
 	api := newTestAPI()
 	probe := newWSProbe(t)
@@ -132,7 +133,7 @@ func dataChannelTestClientIn(
 		}
 		return pc.ConnectionState() == webrtc.PeerConnectionStateConnected
 	})
-	return control, audio, media, peer
+	return control, audio, media, peer, pc
 }
 
 // The SFU keeps "control" and closes every other label. A legacy "audio"

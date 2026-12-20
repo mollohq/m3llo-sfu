@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,18 +17,39 @@ import (
 // the moment the channel opens.
 type controlTestClient struct {
 	peer    *Peer
+	pc      *webrtc.PeerConnection
 	control *webrtc.DataChannel
 	binary  chan []byte
 	text    chan string
+	// stall, when set, blocks the client's read of the control channel
+	// on the first binary message until release is closed.
+	stall   atomic.Bool
+	release chan struct{}
 }
 
 func connectControlTestClient(t *testing.T, s *Server, sessionID, user, role string) *controlTestClient {
 	t.Helper()
-	c := &controlTestClient{binary: make(chan []byte, 256), text: make(chan string, 64)}
-	c.control, _, _, c.peer = dataChannelTestClientIn(t, s, false, sessionID, user, role,
+	c := &controlTestClient{
+		binary:  make(chan []byte, 256),
+		text:    make(chan string, 64),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		if c.stall.Load() {
+			close(c.release)
+		}
+	})
+	c.control, _, _, c.peer, c.pc = dataChannelTestClientIn(t, s, false, sessionID, user, role,
 		func(msg webrtc.DataChannelMessage) {
 			if msg.IsString {
 				c.text <- string(msg.Data)
+				return
+			}
+			if c.stall.Load() {
+				// Pion calls OnMessage from the channel's read loop: while
+				// it blocks, the client reads nothing and the SCTP receive
+				// window closes.
+				<-c.release
 				return
 			}
 			c.binary <- msg.Data
@@ -377,4 +399,93 @@ func TestStreamHostControlSkipsBrokenViewers(t *testing.T) {
 	waitFor(t, "the dropped counter", func() bool {
 		return relayOf(t, s, "broken").ControlHostDropped >= 4
 	})
+}
+
+// A viewer that stops reading does not make the SFU buffer the host's
+// control messages without a bound: a send that would take the viewer's
+// control channel over maxSendBufferBytes (2 MiB, as SendMedia) is
+// skipped and counted. The other viewer gets every message.
+func TestStreamHostControlBoundsAStalledViewer(t *testing.T) {
+	s := newStreamTestServer(newTestAPI())
+	host := connectControlTestClient(t, s, "stall", "host", "host")
+	stalled := connectControlTestClient(t, s, "stall", "stalled", "viewer")
+	live := connectControlTestClient(t, s, "stall", "live", "viewer")
+	host.ready(t)
+	stalled.ready(t)
+	live.ready(t)
+	stalled.stall.Store(true)
+
+	const shapes = 80 // 80 * 65552 bytes, about 5 MiB
+	sent := make([][]byte, shapes)
+	for i := range sent {
+		sent[i] = hostCursorShape(int32(i), 0, 128, 128, byte(i))
+		host.send(t, sent[i])
+	}
+	for i, m := range sent {
+		live.expectBinary(t, "shape "+strconv.Itoa(i), m)
+	}
+	waitFor(t, "a skipped send to the stalled viewer", func() bool {
+		return relayOf(t, s, "stall").ControlHostDropped > 0
+	})
+	stalled.peer.pcMu.RLock()
+	dc := stalled.peer.ControlChannel
+	stalled.peer.pcMu.RUnlock()
+	if buffered := dc.BufferedAmount(); buffered > maxSendBufferBytes {
+		t.Fatalf("the stalled viewer's control channel buffers %d bytes, limit %d", buffered, maxSendBufferBytes)
+	}
+}
+
+// The replay goes on the channel that opened, once. A replay for a control
+// channel that is no longer the viewer's current one sends nothing: it does
+// not go to the newer channel, which got its own replay.
+func TestStreamReplayForAnOldControlChannelSendsNothing(t *testing.T) {
+	s := newStreamTestServer(newTestAPI())
+	host := connectControlTestClient(t, s, "two-channels", "host", "host")
+	v := connectControlTestClient(t, s, "two-channels", "v", "viewer")
+	host.ready(t)
+	v.ready(t)
+	host.send(t, hostPauseV1(1))
+	v.expectBinary(t, "pause", hostPauseV1(1))
+
+	v.peer.pcMu.RLock()
+	first := v.peer.ControlChannel
+	v.peer.pcMu.RUnlock()
+
+	second := make(chan []byte, 16)
+	dc2, err := v.pc.CreateDataChannel("control", nil)
+	if err != nil {
+		t.Fatalf("second control channel: %v", err)
+	}
+	dc2.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if !msg.IsString {
+			second <- msg.Data
+		}
+	})
+	select {
+	case got := <-second:
+		if !bytes.Equal(got, hostPauseV1(1)) {
+			t.Fatalf("second channel replay: got %s", describeControl(got))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second control channel got no replay")
+	}
+	v.peer.pcMu.RLock()
+	current := v.peer.ControlChannel
+	v.peer.pcMu.RUnlock()
+	if current == first {
+		t.Fatal("the SFU did not take the second control channel")
+	}
+
+	// A late replay for the first channel, as its OnOpen goroutine can run
+	// after the second channel opened.
+	pc, pcGeneration := v.peer.currentPeerConnection()
+	sess, sessionGeneration := v.peer.currentSession()
+	sess.(*StreamSession).replayHostControl(v.peer, pc, pcGeneration, sessionGeneration, first)
+	select {
+	case got := <-second:
+		t.Fatalf("the second channel got a second replay: %s", describeControl(got))
+	case got := <-v.binary:
+		t.Fatalf("the old channel got a second replay: %s", describeControl(got))
+	case <-time.After(500 * time.Millisecond):
+	}
 }
