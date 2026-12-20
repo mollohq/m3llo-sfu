@@ -1611,7 +1611,7 @@ func (s *StreamSession) sendHostControl(viewer *Peer, data []byte) {
 	s.controlHostDropped.Add(1)
 	if err != nil {
 		// An open channel refused the message, for example over the
-		// viewer's SCTP max message size (01-SFU.md §5.3).
+		// viewer's SCTP max message size (01-SFU.md §6.1).
 		s.logHostControl("stream_host_control_send_failed", viewer, len(data), err)
 	}
 }
