@@ -109,6 +109,12 @@ type Peer struct {
 	// estimator is the gcc estimator of PC (stream viewers only), nil
 	// otherwise. Guarded by pcMu.
 	estimator *viewerEstimator
+	// streamControlMu orders the host control messages to a stream viewer:
+	// the last-state replay and the live fan-out (stream_session.go).
+	// replayedControl is the control channel that got the replay. Guarded
+	// by streamControlMu.
+	streamControlMu sync.Mutex
+	replayedControl *webrtc.DataChannel
 
 	// RTP audio tracks (voice sessions)
 	OutgoingTracks  map[string]*outgoingTrack // sender user_id -> outgoing track
@@ -440,18 +446,25 @@ func (p *Peer) SendMedia(data []byte) bool {
 // SendControl sends a control packet via the reliable DataChannel.
 // Returns true only when the packet is handed to Pion for delivery.
 func (p *Peer) SendControl(data []byte) bool {
+	sent, _ := p.sendControl(data)
+	return sent
+}
+
+// sendControl is SendControl with the error of the Pion send. The error is
+// nil when the channel is absent or not open.
+func (p *Peer) sendControl(data []byte) (bool, error) {
 	p.pcMu.RLock()
 	defer p.pcMu.RUnlock()
 	dc := p.ControlChannel
 	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
-		return false
+		return false, nil
 	}
 	if err := dc.Send(data); err != nil {
-		return false
+		return false, err
 	}
 	p.PacketsSent.Add(1)
 	p.BytesSent.Add(int64(len(data)))
-	return true
+	return true, nil
 }
 
 // signalingWriteTimeout bounds one signaling write. A peer whose socket
