@@ -181,17 +181,24 @@ type StreamRelaySizeBuckets struct {
 }
 
 type StreamRelaySnapshot struct {
-	MediaInPackets         int64
-	MediaInBytes           int64
-	MediaForwardAttempts   int64
-	MediaForwardedPackets  int64
-	MediaForwardedBytes    int64
-	MediaDroppedPackets    int64
-	MediaDroppedBytes      int64
-	ControlInPackets       int64
-	ControlInBytes         int64
-	ControlForwarded       int64
-	ControlDropped         int64
+	MediaInPackets        int64
+	MediaInBytes          int64
+	MediaForwardAttempts  int64
+	MediaForwardedPackets int64
+	MediaForwardedBytes   int64
+	MediaDroppedPackets   int64
+	MediaDroppedBytes     int64
+	ControlInPackets      int64
+	ControlInBytes        int64
+	ControlForwarded      int64
+	ControlDropped        int64
+	// ControlHost* count the host's control messages to the viewers
+	// (ControlIn*, ControlForwarded and ControlDropped count the viewers'
+	// messages to the host).
+	ControlHostInPackets   int64
+	ControlHostForwarded   int64
+	ControlHostDropped     int64
+	ControlHostOversize    int64
 	KeyframeLikeMessages   int64
 	MaxMediaMessageBytes   int64
 	SizeBuckets            StreamRelaySizeBuckets
@@ -252,6 +259,18 @@ type StreamSession struct {
 	controlInBytes   atomic.Int64
 	controlForwarded atomic.Int64
 	controlDropped   atomic.Int64
+
+	// Host-to-viewer control: host messages in, sends to viewers handed to
+	// Pion, sends not handed to Pion, host messages over the size limit.
+	controlHostIn        atomic.Int64
+	controlHostForwarded atomic.Int64
+	controlHostDropped   atomic.Int64
+	controlHostOversize  atomic.Int64
+	// hostControlMu guards hostControl. Lock order: videoMu, hostControlMu,
+	// a peer's pcMu. No send runs under it.
+	hostControlMu   sync.Mutex
+	hostControl     hostControlState
+	hostControlLogs *logSampler
 
 	keyframeLikeMessages atomic.Int64
 	maxMediaMessageBytes atomic.Int64
@@ -351,7 +370,8 @@ func NewStreamSession(id, crewID string, logger *logging.Logger, snapshotCfg str
 		feedback: streamFeedbackState{
 			remb: make(map[string]streamREMBEstimate),
 		},
-		idrCache: newStreamIdrPacketCache(),
+		idrCache:        newStreamIdrPacketCache(),
+		hostControlLogs: newLogSampler(5, time.Minute),
 	}
 
 	if snapshotCfg.enabled && snapshotCfg.r2 != nil {
@@ -510,6 +530,7 @@ func (s *StreamSession) Join(peer *Peer) ([]MemberInfo, error) {
 			s.state = SessionActive
 			s.drainingAt = time.Time{}
 			old.clearSession(s)
+			s.clearHostControl()
 			announceHostLocked(s.peersLocked(peer))
 			s.videoMu.Unlock()
 			old.Close()
@@ -530,6 +551,7 @@ func (s *StreamSession) Join(peer *Peer) ([]MemberInfo, error) {
 			peer.bindSession(s)
 			s.state = SessionActive
 			s.drainingAt = time.Time{}
+			s.clearHostControl()
 			announceHostLocked(s.peersLocked(peer))
 			if held {
 				// The viewers kept their legs through the hold: the
@@ -1471,8 +1493,7 @@ func (s *StreamSession) wireControlChannelFor(
 			return
 		}
 		if peer.Role != "viewer" {
-			// The SFU forwards nothing from the host's control channel.
-			// The stage 4 rung message is logged for the session timeline.
+			// The rung message is logged for the session timeline.
 			if w, h, fps, ok := parseRungMessage(msg); ok && s.logger != nil {
 				s.logger.Info("stream_rung_change", logging.D{
 					"session": s.id,
@@ -1481,6 +1502,10 @@ func (s *StreamSession) wireControlChannelFor(
 					"h":       h,
 					"fps":     fps,
 				})
+			}
+			// The host's binary messages go to every viewer; text does not.
+			if !msg.IsString {
+				s.fanOutHostControl(peer, pc, pcGeneration, sessionGeneration, msg.Data)
 			}
 			return
 		}
@@ -1499,6 +1524,191 @@ func (s *StreamSession) wireControlChannelFor(
 			s.recordControlForward(false)
 		}
 	})
+	if peer.Role == "viewer" {
+		// The caller holds the viewer's pcMu (wireControlChannelForSession):
+		// the replay takes streamControlMu, then pcMu, so it runs apart.
+		go s.replayHostControl(peer, pc, pcGeneration, sessionGeneration, control)
+	}
+}
+
+// fanOutHostControl sends one binary control message of the host to every
+// viewer and keeps it as the last host state of its kind.
+func (s *StreamSession) fanOutHostControl(
+	host *Peer,
+	pc *webrtc.PeerConnection,
+	pcGeneration uint64,
+	sessionGeneration uint64,
+	data []byte,
+) {
+	s.controlHostIn.Add(1)
+	if len(data) > maxHostControlMessageBytes {
+		s.controlHostOversize.Add(1)
+		s.logHostControl("stream_host_control_oversize", host, len(data), nil)
+		return
+	}
+	s.hostControlMu.Lock()
+	// The check under hostControlMu: a host that left or was replaced
+	// (clearSession, then clearHostControl) cannot put its state back.
+	if !host.isCurrentConnectionSession(pc, pcGeneration, s, sessionGeneration) {
+		s.hostControlMu.Unlock()
+		return
+	}
+	if s.hostControl.owner != host {
+		s.hostControl = hostControlState{owner: host}
+	}
+	s.hostControl.remember(data)
+	s.hostControlMu.Unlock()
+
+	for _, viewer := range s.viewers.Snapshot() {
+		viewer.streamControlMu.Lock()
+		s.sendHostControl(viewer, data, nil)
+		viewer.streamControlMu.Unlock()
+	}
+}
+
+// replayHostControl sends the last host state to a viewer whose control
+// channel is open, once per channel.
+//
+// Ordering: the viewer's streamControlMu is held from the read of the state
+// to the last replay send, and each live send to the viewer takes it too.
+// A live message stored before the read is in the replay (and its live send
+// can come again after it, with the same newest data). A live message stored
+// after the read is sent after the replay. So the last message of each kind
+// that the viewer gets is the newest one.
+func (s *StreamSession) replayHostControl(
+	viewer *Peer,
+	pc *webrtc.PeerConnection,
+	pcGeneration uint64,
+	sessionGeneration uint64,
+	control *webrtc.DataChannel,
+) {
+	if control.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	viewer.streamControlMu.Lock()
+	defer viewer.streamControlMu.Unlock()
+	viewer.pcMu.RLock()
+	current := viewer.ControlChannel
+	viewer.pcMu.RUnlock()
+	if viewer.replayedControl == control || current != control ||
+		!viewer.isCurrentConnectionSession(pc, pcGeneration, s, sessionGeneration) {
+		return
+	}
+	viewer.replayedControl = control
+	s.hostControlMu.Lock()
+	messages := s.hostControl.replay()
+	s.hostControlMu.Unlock()
+	// The replay goes only on control. A newer control channel of the
+	// viewer gets its own replay; this one then sends nothing.
+	for _, m := range messages {
+		s.sendHostControl(viewer, m, control)
+	}
+}
+
+// sendHostControl sends one host message to viewer (on want only, when
+// not nil) and counts it. Call it with viewer.streamControlMu held.
+func (s *StreamSession) sendHostControl(viewer *Peer, data []byte, want *webrtc.DataChannel) {
+	result, err := viewer.sendControlBounded(data, want)
+	switch result {
+	case controlSent:
+		s.controlHostForwarded.Add(1)
+		return
+	case controlBufferFull:
+		s.logHostControl("stream_host_control_buffer_full", viewer, len(data), nil)
+	case controlSendFailed:
+		// An open channel refused the message, for example over the
+		// viewer's SCTP max message size (01-SFU.md §6.1).
+		s.logHostControl("stream_host_control_send_failed", viewer, len(data), err)
+	}
+	s.controlHostDropped.Add(1)
+}
+
+func (s *StreamSession) logHostControl(event string, peer *Peer, size int, err error) {
+	if s.logger == nil {
+		return
+	}
+	suppressed, ok := s.hostControlLogs.allow(time.Now())
+	if !ok {
+		return
+	}
+	fields := logging.D{
+		"session":    s.id,
+		"user":       peer.UserID,
+		"bytes":      size,
+		"suppressed": suppressed,
+	}
+	if err != nil {
+		fields["error"] = err.Error()
+	}
+	s.logger.Warn(event, fields)
+}
+
+// clearHostControl drops the last host state: it belongs to one host
+// instance. Call it with videoMu held, after the host's clearSession.
+func (s *StreamSession) clearHostControl() {
+	s.hostControlMu.Lock()
+	s.hostControl = hostControlState{}
+	s.hostControlMu.Unlock()
+}
+
+// hostControlState is the last host control message of each kind that a
+// late viewer needs (the 0x04 family). Other messages are not kept.
+type hostControlState struct {
+	owner   *Peer
+	pauseV1 []byte // [0x04, 0x03, state]
+	pauseV2 []byte // [0x04, 0x03, state, reason]
+	rung    []byte // [0x04, 0x05, w u16 BE, h u16 BE, fps]
+	idle    []byte // [0x04, 0x04, idle]
+	shape   []byte // the last cursor message with has_shape == 1
+	cursor  []byte // the last cursor message
+	// cursorIsShape is true when cursor is the same message as shape.
+	cursorIsShape bool
+}
+
+func (st *hostControlState) remember(m []byte) {
+	if len(m) < 3 || m[0] != 0x04 {
+		return
+	}
+	switch m[1] {
+	case 0x02: // [0x04, 0x02, x i32 LE, y i32 LE, visible, has_shape, ...]
+		if len(m) < 12 {
+			return
+		}
+		st.cursor = m
+		st.cursorIsShape = m[11] == 1
+		if st.cursorIsShape {
+			st.shape = m
+		}
+	case 0x03:
+		switch len(m) {
+		case 3:
+			st.pauseV1 = m
+		case 4:
+			st.pauseV2 = m
+		}
+	case 0x04:
+		if len(m) == 3 {
+			st.idle = m
+		}
+	case 0x05:
+		if len(m) == 7 {
+			st.rung = m
+		}
+	}
+}
+
+// replay returns the kept messages in the order a late viewer gets them.
+func (st *hostControlState) replay() [][]byte {
+	var out [][]byte
+	for _, m := range [][]byte{st.pauseV1, st.pauseV2, st.rung, st.idle, st.shape} {
+		if m != nil {
+			out = append(out, m)
+		}
+	}
+	if st.cursor != nil && !st.cursorIsShape {
+		out = append(out, st.cursor)
+	}
+	return out
 }
 
 func (s *StreamSession) RelaySnapshot() StreamRelaySnapshot {
@@ -1514,6 +1724,10 @@ func (s *StreamSession) RelaySnapshot() StreamRelaySnapshot {
 		ControlInBytes:        s.controlInBytes.Load(),
 		ControlForwarded:      s.controlForwarded.Load(),
 		ControlDropped:        s.controlDropped.Load(),
+		ControlHostInPackets:  s.controlHostIn.Load(),
+		ControlHostForwarded:  s.controlHostForwarded.Load(),
+		ControlHostDropped:    s.controlHostDropped.Load(),
+		ControlHostOversize:   s.controlHostOversize.Load(),
 		KeyframeLikeMessages:  s.keyframeLikeMessages.Load(),
 		MaxMediaMessageBytes:  s.maxMediaMessageBytes.Load(),
 		SizeBuckets: StreamRelaySizeBuckets{
@@ -1620,6 +1834,7 @@ func (s *StreamSession) RemovePeerInstance(peer *Peer) {
 		s.host = nil
 		s.lifecycleGeneration++
 		peer.clearSession(s)
+		s.clearHostControl()
 		if s.state != SessionClosed {
 			s.state = SessionDraining
 			s.drainingAt = time.Now()
@@ -1839,6 +2054,11 @@ func ingressLossPct(snapshot StreamRelaySnapshot) float64 {
 	}
 	return float64(snapshot.RTPIngressLost) / float64(snapshot.RTPIngressExpected) * 100
 }
+
+// maxHostControlMessageBytes is the largest host control message that the
+// SFU forwards and keeps: a cursor message with the largest shape (128 x 128
+// RGBA): 12 header bytes, w u16, h u16, then w*h*4 bytes.
+const maxHostControlMessageBytes = 12 + 4 + 128*128*4
 
 // controlPong is the answer to a control-channel ping: the same text with
 // "ping" turned into "pong" (`{"type":"ping","ts":N}`, libmello

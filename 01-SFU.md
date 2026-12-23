@@ -57,7 +57,7 @@ Mello uses an SFU to remove mesh P2P fan-out limits while preserving low latency
 | Decision | Why |
 |---|---|
 | Stream video relay over H.264 RTP tracks | Hop-local NACK repair and standard RTCP feedback without transcoding or RTP renumbering |
-| Stream control over reliable DataChannel only | Cursor, ping/pong, reliable metadata; no stream-video DataChannel |
+| Stream control over reliable DataChannel only | Cursor, pause, idle, rung (host to viewers, with a last-state replay), ping/pong, viewer requests to the host; no stream-video DataChannel |
 | Voice relay over RTP tracks (Opus) | Better multi-party voice topology, explicit per-sender track semantics, and robust renegotiation control |
 | In-memory session store with drain timeout | Simple, fast runtime with predictable reconnect semantics after failures/restarts |
 | ICE-lite when public IP is configured | Reduces server-side ICE complexity and CPU while clients perform full ICE |
@@ -361,7 +361,7 @@ not wait for any channel other than `control` before it is ready.
 
 | Message | Notes |
 |---|---|
-| `{"type":"ping","ts":<ms>}` | The SFU echoes it as `pong` (text) on the channel it came on: voice, and stream host and viewer legs. RTT and liveness. A stream ping is answered, not forwarded to the host (before, a viewer's ping went to the host and a host's was ignored, so stream `rtt_ms` was 0; `TestStreamControlChannelAnswersPing`) |
+| `{"type":"ping","ts":<ms>}` | The SFU echoes it as `pong` (text) on the channel it came on: voice, and stream host and viewer legs. RTT and liveness. A stream ping is answered, not forwarded to the host or to the viewers (before, a viewer's ping went to the host and a host's was ignored, so stream `rtt_ms` was 0; `TestStreamControlChannelAnswersPing`) |
 | `{"type":"speaking","on":<bool>}` | Sent when the client's VAD opens or closes, at most one change per 100 ms. The SFU records it per peer for the `rtp_blackout` check and fans a change out (§5.4) |
 
 ### 5.4 Server -> Client Messages
@@ -626,11 +626,43 @@ DataChannel. A stream `control` channel gets `pong` too.
   sooner.
 - DataChannels on stream sessions:
   - `control` carries reliable viewer-to-host control (forwarded to the
-    host; the host's own messages are not forwarded) and ping/pong (the
+    host, never to another viewer), the host's binary messages (forwarded
+    to every viewer, with a last-state replay, below) and ping/pong (the
     SFU answers each `ping` on the leg it came on, §5.3),
   - there is no stream-video `media` DataChannel: the SFU closes a channel
     with any other label (`media` or another; log `datachannel_rejected`),
     except a legacy `audio` channel (§5.3).
+
+**Stream host control fan-out.** The host sends small binary state messages
+on `control`. The SFU sends each one to every viewer of the session.
+
+| Message | Bytes |
+|---|---|
+| Cursor | `[0x04, 0x02, x i32 LE, y i32 LE, visible u8, has_shape u8]`. When `has_shape` is 1, `w u16, h u16` and `w*h*4` RGBA bytes follow. The shape is at most 128 x 128, so the largest message is 65552 bytes |
+| Pause v1 | `[0x04, 0x03, state]` |
+| Pause v2 | `[0x04, 0x03, state, reason]`. The host sends v1, then v2, for each change |
+| Idle | `[0x04, 0x04, idle]` |
+| Rung | `[0x04, 0x05, w u16 BE, h u16 BE, fps]`. The SFU also logs it as `stream_rung_change` |
+
+| Rule | Behaviour |
+|---|---|
+| What goes to the viewers | Each binary message from the current host connection. The SFU is a relay: a message outside the `0x04` family goes too. Host text (a `ping`) does not go to the viewers |
+| Size limit | A host message over `maxHostControlMessageBytes` (65552 bytes, the largest cursor message) is dropped. It is not forwarded and not kept. The SFU counts it in `control_host_oversize` and logs `stream_host_control_oversize` (sampled) |
+| Slow or closed viewer | Pion queues each send and does not wait for the network. Its queue has no limit, so the SFU sets one: when the viewer's control channel has buffered bytes plus the message over 2 MiB (`maxSendBufferBytes`, as for `SendMedia`), the SFU skips the send to that viewer. A viewer with no open channel or a full buffer does not stop the delivery to the others. No session lock is held during the sends. A full control buffer does not count toward the slow-peer ejection |
+| Failed send | The SFU counts each skipped or failed send in `control_host_dropped`. For a full buffer it logs `stream_host_control_buffer_full` (sampled). When Pion refuses a send on an open channel, it logs `stream_host_control_send_failed` (sampled), with the size and the error. A viewer that missed a message can keep an old state until the next message of that kind |
+| Last state | The session keeps the last host message of each kind: pause v1, pause v2, rung, idle, the last cursor message with a shape, and the last cursor message |
+| Replay | When a viewer's control channel opens (Pion `OnOpen`), the SFU sends the kept messages in this order: pause v1, pause v2, rung, idle, cursor shape, cursor. It skips the cursor when it is the same message as the shape. It sends only the kinds that it has. A viewer gets one replay for each control channel. The replay goes only on the channel that opened, and only while it is the viewer's current control channel. The same 2 MiB limit applies |
+| Replay and live messages | A per-viewer lock covers the read of the last state and the replay sends. Each live send to that viewer takes the same lock. A live message that the SFU keeps before the read is in the replay. A live message that the SFU keeps after the read goes after the replay. So the last message of each kind that a viewer gets is the newest. A viewer can get the newest message of a kind two times |
+| Owner | The last state belongs to one host instance. The SFU clears it when the host leaves and when a new host joins or replaces it. A message from a stale host connection is ignored and not kept |
+
+Why the replay: the host sends its state again when it gets `member_joined`
+for a new viewer. That event comes before the viewer's ICE, DTLS and control
+channel are up, so the viewer does not get those messages.
+
+Message size and SCTP: Pion can send a message up to the remote's
+`a=max-message-size`. A Pion peer announces 1073741823 bytes. When the remote
+SDP has no `a=max-message-size`, Pion uses 65535 bytes, so a 65552-byte cursor
+message to that viewer fails. The SFU then counts and logs the failed send.
 
 **Stream game audio:**
 
@@ -922,6 +954,16 @@ Stream-session detail (`/admin/api/session/{id}`) additionally exposes:
   RTX repairs (`rtp_rtx_recovered`, `rtp_rtx_duplicate`), the viewer NACKs
   (`rtp_viewer_nacked_packets`), the slow-viewer keyframe drops
   (`rtp_slow_viewer_dropped`) and `rtp_viewer_rtcp_invalid`.
+- In `stream_relay`, the control counters:
+
+  | Field | Counts |
+  |---|---|
+  | `control_in_packets`, `control_in_bytes` | Viewer messages to the host (a ping is not counted) |
+  | `control_forwarded`, `control_dropped` | Viewer messages sent to the host, and not sent (no host or no open host channel) |
+  | `control_host_in_packets` | Binary messages from the host |
+  | `control_host_forwarded` | Host messages sent to a viewer, one for each viewer, replay included |
+  | `control_host_dropped` | Host messages not sent to a viewer: no open channel, a full buffer (buffered bytes plus the message over 2 MiB), or Pion refused the send |
+  | `control_host_oversize` | Host messages over the size limit (65552 bytes), dropped (§6.1) |
 
 `/admin/api/logs` reads the in-memory ring (10 000 entries) with the filters
 `level` (minimum), `event`, `session`, `user` (exact), `after` and `before`
@@ -1055,8 +1097,9 @@ What it keeps:
 - **Peer minutes per UTC day**, type, role and synthetic, accrued every 10 s
   (`internal/minutes/daily.go`).
 
-Rung changes: the host's stage 4 rung message (`[0x04, 0x05, w, h, fps]` on the
-control channel) is not forwarded; the SFU logs it as `stream_rung_change`.
+Rung changes: the host's rung message (`[0x04, 0x05, w, h, fps]` on the
+control channel) goes to every viewer (§6.1); the SFU also logs it as
+`stream_rung_change`.
 It carries no reason, so the event's reason is inferred from the host's last
 report: `encoder` (queue drops, or a mean encode time at or over 80 % of the
 frame interval), else `bitrate` on the way down, `recovered` on the way up
@@ -1384,7 +1427,8 @@ Use this section as a contributor/agent index when implementing features or debu
 |---|---|
 | Stream member model and events | `internal/server/stream_session.go` (`Join`, `AddPeer`, `RemovePeerInstance`) |
 | Stream RTP video forwarding | `internal/server/stream_session.go` (`WireVideoTrack`, `WireViewerVideo`) |
-| Stream DataChannel compatibility/control | `internal/server/stream_session.go` (`WireDataChannels`) |
+| Stream DataChannel compatibility/control | `internal/server/stream_session.go` (`WireDataChannels`, `wireControlChannelFor`) |
+| Stream host control fan-out and last-state replay | `internal/server/stream_session.go` (`fanOutHostControl`, `replayHostControl`, `hostControlState`) |
 | Stream relay observability counters | `internal/server/stream_session.go` (`RelaySnapshot`) |
 | Stream snapshot tap and per-session count | `internal/server/stream_session.go` (`readHostVideoRTP`, `tapSnapshotRTP`, `SnapshotCount`) |
 | Snapshot RTP assembly | `internal/snapshot/rtp_input.go` |
