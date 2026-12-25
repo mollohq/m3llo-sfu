@@ -19,9 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The go line of go.mod (1.24). go1.26.1 faults in Pion on Windows 11
-      # (golang/go#77975); the Docker image is
-      # golang:1.24.
+      # The go line of go.mod (1.27.5), the Go of the Docker image.
+      # go1.26.0 and go1.26.1 fault in Pion on Windows 11 (golang/go#77975).
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
