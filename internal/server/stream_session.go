@@ -717,6 +717,7 @@ func (s *StreamSession) readHostVideoRTP(
 		s.videoMu.Unlock()
 		cancel()
 	}()
+	defer recoverPeerPanic(s.logger, peer, "stream_host_video_reader")
 
 	var duplicates streamSequenceWindow
 	first := true
@@ -1009,6 +1010,7 @@ func (s *StreamSession) markViewerVideoLiveLocked(leg *streamViewerVideo) {
 }
 
 func (s *StreamSession) writeViewerVideoRTP(leg *streamViewerVideo) {
+	defer recoverPeerPanic(s.logger, leg.peer, "stream_viewer_video_writer")
 	select {
 	case <-leg.ctx.Done():
 		return
@@ -1069,6 +1071,7 @@ func (s *StreamSession) sendViewerVideoRTP(leg *streamViewerVideo, pkt *rtp.Pack
 }
 
 func (s *StreamSession) readViewerVideoRTCP(leg *streamViewerVideo) {
+	defer recoverPeerPanic(s.logger, leg.peer, "stream_viewer_rtcp_reader")
 	buffer := make([]byte, streamVideoRTCPReadBuffer)
 	var invalid int64
 	for {
@@ -1475,6 +1478,7 @@ func (s *StreamSession) wireControlChannelFor(
 		return
 	}
 	control.OnMessage(func(msg webrtc.DataChannelMessage) {
+		defer recoverPeerPanic(s.logger, peer, "stream_control_message")
 		if !peer.isCurrentConnectionSession(pc, pcGeneration, s, sessionGeneration) {
 			return
 		}
@@ -1582,6 +1586,7 @@ func (s *StreamSession) replayHostControl(
 	sessionGeneration uint64,
 	control *webrtc.DataChannel,
 ) {
+	defer recoverPeerPanic(s.logger, viewer, "stream_control_replay")
 	if control.ReadyState() != webrtc.DataChannelStateOpen {
 		return
 	}

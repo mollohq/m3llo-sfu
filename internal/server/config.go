@@ -4,6 +4,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -46,6 +47,16 @@ type Config struct {
 	// Limits
 	MaxSessions        int
 	MaxPeersPerSession int
+
+	// Signaling socket limits (01-SFU.md section 4.3). 0 turns a limit off.
+	// JoinTimeout closes a socket that has not joined a session in time.
+	// The caps count open sockets: in total, per client address and per
+	// account. A socket holds at most one session, so MaxSocketsPerUser also
+	// caps the sessions of one account.
+	JoinTimeout       time.Duration
+	MaxSockets        int
+	MaxSocketsPerIP   int
+	MaxSocketsPerUser int
 
 	// Stream snapshots: any S3-compatible store (Cloudflare R2, MinIO, AWS
 	// S3). The env names say R2 for history.
@@ -97,6 +108,10 @@ func ConfigFromEnv() Config {
 		SnapshotIntervalSec: envOrInt("SFU_SNAPSHOT_INTERVAL_S", 10),
 		MaxSessions:         envOrInt("SFU_MAX_SESSIONS", 500),
 		MaxPeersPerSession:  envOrInt("SFU_MAX_PEERS_PER_SESSION", 100),
+		JoinTimeout:         time.Duration(envOrInt("SFU_JOIN_TIMEOUT_S", 10)) * time.Second,
+		MaxSockets:          envOrInt("SFU_MAX_SOCKETS", 10_000),
+		MaxSocketsPerIP:     envOrInt("SFU_MAX_SOCKETS_PER_IP", 256),
+		MaxSocketsPerUser:   envOrInt("SFU_MAX_SOCKETS_PER_USER", 16),
 		LogLevel:            envOr("SFU_LOG_LEVEL", "info"),
 		StorePath:           os.Getenv("SFU_STORE_PATH"),
 		StoreRetentionDays:  envOrInt("SFU_STORE_RETENTION_DAYS", 30),
