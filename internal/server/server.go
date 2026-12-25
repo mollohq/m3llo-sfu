@@ -51,6 +51,11 @@ type Server struct {
 	// authFailLogs samples the auth_failed log of /ws: anyone can send a
 	// bad token, so the entries are capped per minute.
 	authFailLogs *logSampler
+	// sockets counts open signaling sockets against the caps of the
+	// config. A nil sockets limits nothing. socketLimitLogs samples the
+	// ws_socket_limit log.
+	sockets         *socketLimiter
+	socketLimitLogs *logSampler
 
 	snapshotEnabled  bool
 	snapshotInterval time.Duration
@@ -268,6 +273,8 @@ func New(cfg Config) (*Server, error) {
 		clientIPs:        newClientIPResolver(cfg.TrustedProxies),
 		authFails:        newFailLimiter(authFailMax, authFailWindow),
 		authFailLogs:     newLogSampler(authFailLogMax, time.Minute),
+		sockets:          newSocketLimiter(cfg),
+		socketLimitLogs:  newLogSampler(authFailLogMax, time.Minute),
 		snapshotEnabled:  snapshotEnabled,
 		snapshotInterval: snapshotInterval,
 		snapshotR2:       snapshotR2,

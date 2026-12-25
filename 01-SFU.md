@@ -281,6 +281,25 @@ Rejections use explicit signaling errors:
   error.
 - `HOST_ALREADY_CONNECTED` (stream host conflict)
 
+Signaling sockets are bounded too, at the WebSocket upgrade (§12.2). `0`
+turns a limit off. The defaults leave room for a crew of 50 behind one
+address, each member in voice and in a stream from two devices:
+
+- `SFU_MAX_SOCKETS` (default `10000`): open sockets in total. Over it: `503`.
+- `SFU_MAX_SOCKETS_PER_IP` (default `256`): open sockets of one client
+  address (§7.2 names the address). Over it: `429`.
+- `SFU_MAX_SOCKETS_PER_USER` (default `16`): open sockets of one account
+  (the token's `user_id`, or the test-mode user). A socket holds at most one
+  session, so this also caps the sessions of one account. Over it: `429`.
+- `SFU_JOIN_TIMEOUT_S` (default `10`): a socket that has not joined a session
+  this many seconds after the upgrade is closed with code `1008` and reason
+  `join_timeout` (log `ws_join_timeout`). A refused join does not count as a
+  join. The mello client joins right after the welcome.
+
+A refused upgrade logs `ws_socket_limit` with the cap (`total`, `per_ip` or
+`per_user`), sampled like `auth_failed` (§7.1). A closed socket gives its
+slot back after its peer is cleaned up.
+
 ---
 
 ## 5. Signaling Contract (WebSocket)
@@ -298,6 +317,10 @@ Test/dev mode:
 - Intended for soak/testing tools, canaries and local diagnostics.
 - Off unless `SFU_TEST_PASSWORD` is set. Its own secret, not the admin
   password: it travels in a query string, which proxies and access logs keep.
+
+Both modes count against the socket caps and the join timeout (§4.3). A soak
+of more than 256 clients from one address needs a higher
+`SFU_MAX_SOCKETS_PER_IP`.
 
 ### 5.2 Message Envelope
 
@@ -1105,10 +1128,9 @@ report: `encoder` (queue drops, or a mean encode time at or over 80 % of the
 frame interval), else `bitrate` on the way down, `recovered` on the way up
 (`reason_source: inferred`).
 
-Toolchain: `go.mod` pins `toolchain go1.24.9`, the Go 1.24 patch tested with
-the store and the one the stream gate builds with (the Dockerfile's
-`golang:1.24` image). A `go` command older than that downloads it; a newer
-one builds with itself. Go 1.26.2 or later is also fine.
+Toolchain: the `go` line of `go.mod` is 1.27.5, the Go of the Dockerfile's
+`golang:1.27.5-alpine3.25` image, of CI and of the stream gate. A `go`
+command older than that downloads it; a newer one builds with itself.
 
 Go 1.26.0 and 1.26.1 on Windows have golang/go#77975: overlapped socket I/O
 replaces the high 32 bits of a pointer with 16 or 28 (the IPv4 or IPv6
@@ -1284,6 +1306,12 @@ is a person's own app log.
 ### 9.1 Peer Lifecycle
 
 - WS disconnect triggers peer cleanup and session removal.
+- A panic while the SFU handles one signaling message, in a goroutine of a
+  peer (RTP readers and writers, the viewer RTCP reader, the host control
+  replay, the signaling writer) or in a PeerConnection or DataChannel
+  callback of a peer ends that peer's socket, not the process. The SFU logs
+  `panic_recovered` (error level) with `where`, the user, the panic and the
+  stack, and the peer is then cleaned up as on any disconnect.
 - Cleanup removes a peer by its connection instance, not by user ID, in
   stream and voice sessions. A late cleanup of a connection that a reconnect
   evicted (WS loop exit, ICE timer, slow-peer check) does not remove the new
@@ -1373,7 +1401,8 @@ Specific production envelopes should be validated with soak tooling and deployme
 | Surface | Status | Meaning |
 |---|---|---|
 | `/ws` | `401` | Token invalid, missing, or test password invalid |
-| `/ws` | `429` | Too many wrong test passwords from this address (§7.2) |
+| `/ws` | `429` | Too many wrong test passwords from this address (§7.2), or this address or account holds its most sockets (§4.3) |
+| `/ws` | `503` | The SFU holds its most sockets (§4.3) |
 | `/admin*` | `401` / `403` | Basic auth failed or source IP not allowlisted |
 | `/admin*` | `429` | Too many wrong admin passwords from this address (§7.2) |
 | `/admin*` | `503` | No `SFU_ADMIN_PASSWORD`: the admin API is off (§7.2) |

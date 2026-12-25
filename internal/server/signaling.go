@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -121,8 +122,13 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientIP := s.clientIPs.Of(r)
+	if !s.admitSocket(w, clientIP, claims.UserID) {
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		s.sockets.release(clientIP, claims.UserID)
 		s.Logger.Error("ws_upgrade_failed", logging.D{"error": err.Error()})
 		return
 	}
@@ -148,7 +154,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}),
 	})
 
-	go s.handleSignalingLoop(peer, claims)
+	go s.runSignaling(peer, claims, clientIP)
 }
 
 func (s *Server) handleTestWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -185,13 +191,6 @@ func (s *Server) handleTestWebSocket(w http.ResponseWriter, r *http.Request) {
 		testRole = ""
 	}
 
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		s.Logger.Error("ws_test_upgrade_failed", logging.D{"error": err.Error()})
-		return
-	}
-	conn.SetReadLimit(maxSignalingMessage)
-
 	n := testPeerCounter.Add(1)
 	// Optional stable identity overrides so harnesses can exercise the
 	// same-user reconnect / eviction path (otherwise every WS is a fresh user).
@@ -203,6 +202,17 @@ func (s *Server) handleTestWebSocket(w http.ResponseWriter, r *http.Request) {
 	if testUsername == "" {
 		testUsername = fmt.Sprintf("Browser Test %d", n)
 	}
+
+	if !s.admitSocket(w, clientIP, testUserID) {
+		return
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		s.sockets.release(clientIP, testUserID)
+		s.Logger.Error("ws_test_upgrade_failed", logging.D{"error": err.Error()})
+		return
+	}
+	conn.SetReadLimit(maxSignalingMessage)
 	claims := &auth.Claims{
 		UserID:   testUserID,
 		Username: testUsername,
@@ -235,7 +245,39 @@ func (s *Server) handleTestWebSocket(w http.ResponseWriter, r *http.Request) {
 		}),
 	})
 
-	go s.handleSignalingLoop(peer, claims)
+	go s.runSignaling(peer, claims, clientIP)
+}
+
+// admitSocket takes a socket slot for a client address and an account.
+// When a cap refuses it, it answers the request and returns false: 503 for
+// the total, 429 for the address or the account (01-SFU.md section 4.3).
+func (s *Server) admitSocket(w http.ResponseWriter, clientIP, userID string) bool {
+	limit := s.sockets.acquire(clientIP, userID)
+	if limit == "" {
+		return true
+	}
+	// Anyone with a token can hit a cap, so the entries are sampled.
+	if suppressed, ok := s.socketLimitLogs.allow(time.Now()); ok {
+		s.Logger.Warn("ws_socket_limit", logging.D{
+			"limit":      limit,
+			"user":       userID,
+			"remote_ip":  clientIP,
+			"suppressed": suppressed,
+		})
+	}
+	if limit == socketLimitTotal {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+	} else {
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+	}
+	return false
+}
+
+// runSignaling runs the signaling loop of one socket and gives the socket
+// slot back when the loop has cleaned up.
+func (s *Server) runSignaling(peer *Peer, claims *auth.Claims, clientIP string) {
+	defer s.sockets.release(clientIP, claims.UserID)
+	s.handleSignalingLoop(peer, claims)
 }
 
 func (s *Server) handleSignalingLoop(peer *Peer, claims *auth.Claims) {
@@ -247,9 +289,25 @@ func (s *Server) handleSignalingLoop(peer *Peer, claims *auth.Claims) {
 		}
 	}()
 
+	// A socket must join a session in the join timeout. A refused join
+	// does not count.
+	joined := false
+	if s.config.JoinTimeout > 0 {
+		_ = peer.WS.SetReadDeadline(time.Now().Add(s.config.JoinTimeout))
+	}
+
 	for {
 		_, raw, err := peer.WS.ReadMessage()
 		if err != nil {
+			var ne net.Error
+			if !joined && s.config.JoinTimeout > 0 && errors.As(err, &ne) && ne.Timeout() {
+				s.Logger.Info("ws_join_timeout", logging.D{
+					"user":      claims.UserID,
+					"timeout_s": s.config.JoinTimeout.Seconds(),
+				})
+				peer.SendClose(websocket.ClosePolicyViolation, "join_timeout")
+				return
+			}
 			if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 				peer.cleanLeave.Store(true)
 			}
@@ -269,42 +327,65 @@ func (s *Server) handleSignalingLoop(peer *Peer, claims *auth.Claims) {
 			continue
 		}
 
-		switch msg.Type {
-		case "join_stream", "join_voice":
-			// One session per socket. A second join would leave the peer
-			// in the first session, which then never drains.
-			if sess, _ := peer.currentSession(); sess != nil {
-				peer.SendSignaling("error", ErrorData{Code: "INVALID_REQUEST", Message: "Already joined a session"})
-				continue
-			}
-			if msg.Type == "join_stream" {
-				s.handleJoinStream(peer, claims, msg)
-			} else {
-				s.handleJoinVoice(peer, claims, msg)
-			}
-		case "offer":
-			s.handleOffer(peer, claims, msg)
-		case "answer":
-			s.handleAnswer(peer, claims, msg)
-		case "ice_candidate":
-			s.handleICECandidate(peer, claims, msg)
-		case "client_stats":
-			s.handleClientStats(peer, claims, msg)
-		case "stream_client_stats":
-			s.handleStreamClientStats(peer, claims, msg)
-		case "logs_bundle":
-			// The client's answer to request_logs (01-SFU.md section 8.8).
-			s.handleLogsBundle(peer, claims.UserID, msg.Data)
-		case "leave":
-			s.handleLeave(peer, claims, msg)
+		if s.handleSignalingMessage(peer, claims, msg) {
 			return
-		default:
-			s.Logger.Warn("ws_unknown_message", logging.D{
-				"user": claims.UserID,
-				"type": truncate(msg.Type, maxLoggedClientString),
-			})
+		}
+		if !joined {
+			if sess, _ := peer.currentSession(); sess != nil {
+				joined = true
+				_ = peer.WS.SetReadDeadline(time.Time{})
+			}
 		}
 	}
+}
+
+// handleSignalingMessage handles one message. It returns true when the
+// socket is done: after a leave, or after a panic in a handler, which ends
+// this socket and not the process.
+func (s *Server) handleSignalingMessage(peer *Peer, claims *auth.Claims, msg SignalingMessage) (done bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic(s.Logger, "signaling", claims.UserID, r)
+			done = true
+		}
+	}()
+
+	switch msg.Type {
+	case "join_stream", "join_voice":
+		// One session per socket. A second join would leave the peer
+		// in the first session, which then never drains.
+		if sess, _ := peer.currentSession(); sess != nil {
+			peer.SendSignaling("error", ErrorData{Code: "INVALID_REQUEST", Message: "Already joined a session"})
+			return false
+		}
+		if msg.Type == "join_stream" {
+			s.handleJoinStream(peer, claims, msg)
+		} else {
+			s.handleJoinVoice(peer, claims, msg)
+		}
+	case "offer":
+		s.handleOffer(peer, claims, msg)
+	case "answer":
+		s.handleAnswer(peer, claims, msg)
+	case "ice_candidate":
+		s.handleICECandidate(peer, claims, msg)
+	case "client_stats":
+		s.handleClientStats(peer, claims, msg)
+	case "stream_client_stats":
+		s.handleStreamClientStats(peer, claims, msg)
+	case "logs_bundle":
+		// The client's answer to request_logs (01-SFU.md section 8.8).
+		s.handleLogsBundle(peer, claims.UserID, msg.Data)
+	case "leave":
+		s.handleLeave(peer, claims, msg)
+		return true
+	default:
+		s.Logger.Warn("ws_unknown_message", logging.D{
+			"user": claims.UserID,
+			"type": truncate(msg.Type, maxLoggedClientString),
+		})
+	}
+	return false
 }
 
 func (s *Server) handleJoinStream(peer *Peer, claims *auth.Claims, msg SignalingMessage) {
@@ -589,6 +670,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 	// RTP track handler for voice sessions
 	if isVoice {
 		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+			defer recoverPeerPanic(s.Logger, peer, "voice_on_track")
 			if !peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 				return
 			}
@@ -607,6 +689,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 		streamSession, ok := session.(*StreamSession)
 		if ok {
 			pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+				defer recoverPeerPanic(s.Logger, peer, "stream_on_track")
 				if !peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 					return
 				}
@@ -626,6 +709,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 	if isVoice {
 		voiceSession, _ := session.(*VoiceSession)
 		pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+			defer recoverPeerPanic(s.Logger, peer, "voice_data_channel")
 			if !peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 				return
 			}
@@ -635,6 +719,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 			}
 			if dc.Label() == "control" {
 				dc.OnOpen(func() {
+					defer recoverPeerPanic(s.Logger, peer, "voice_control_open")
 					if !peer.setDataChannelForSession(
 						pc, generation, session, sessionGeneration, dc, false,
 					) {
@@ -647,6 +732,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 					}
 				})
 				dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+					defer recoverPeerPanic(s.Logger, peer, "voice_control_message")
 					if !peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 						return
 					}
@@ -698,12 +784,14 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 			)
 		}
 		pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+			defer recoverPeerPanic(s.Logger, peer, "stream_data_channel")
 			if !peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 				return
 			}
 			switch dc.Label() {
 			case "control":
 				dc.OnOpen(func() {
+					defer recoverPeerPanic(s.Logger, peer, "stream_control_open")
 					if !peer.setDataChannelForSession(
 						pc, generation, session, sessionGeneration, dc, false,
 					) {
@@ -720,6 +808,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		defer recoverPeerPanic(s.Logger, peer, "on_ice_candidate")
 		if c == nil ||
 			!peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 			return
@@ -752,6 +841,7 @@ func (s *Server) handleOffer(peer *Peer, claims *auth.Claims, msg SignalingMessa
 	}
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		defer recoverPeerPanic(s.Logger, peer, "pc_state_change")
 		if !peer.isCurrentConnectionSession(pc, generation, session, sessionGeneration) {
 			return
 		}

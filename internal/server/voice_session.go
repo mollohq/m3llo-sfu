@@ -282,6 +282,7 @@ func (s *VoiceSession) WireAudioTrack(peer *Peer, track *webrtc.TrackRemote) {
 			cancel()
 			close(done)
 		}()
+		defer recoverPeerPanic(s.logger, peer, "voice_audio_reader")
 		consecutiveErrors := 0
 		for {
 			select {

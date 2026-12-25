@@ -128,6 +128,7 @@ func (s *StreamSession) readHostAudioRTP(
 		s.videoMu.Unlock()
 		cancel()
 	}()
+	defer recoverPeerPanic(s.logger, peer, "stream_host_audio_reader")
 
 	for {
 		pkt, _, err := track.ReadRTP()
@@ -299,6 +300,7 @@ func (s *StreamSession) closeViewerAudioLeg(leg *streamViewerAudio) {
 }
 
 func (s *StreamSession) writeViewerAudioRTP(leg *streamViewerAudio) {
+	defer recoverPeerPanic(s.logger, leg.peer, "stream_viewer_audio_writer")
 	for {
 		select {
 		case <-leg.ctx.Done():

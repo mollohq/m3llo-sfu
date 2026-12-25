@@ -10,11 +10,11 @@ set -uo pipefail
 # viewer leg (--viewer-drop-pct) and gates the SFU's repair toward that
 # viewer. Run from the repository root.
 #
-# Go toolchain: go1.24, the version of the production image (Dockerfile).
-# On Windows 11 build 26300 a soak host and an SFU built with go1.26.1
-# fault in pure Go code (Pion's NACK responder and mDNS cache) in 2 of 3
-# 20-viewer runs of 20 s; with go1.24.9 3 of 3 pass. GOTOOLCHAIN overrides.
-export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.24.9}"
+# Go toolchain: go1.27.5, the version of go.mod and the production image
+# (Dockerfile). On Windows 11 build 26300 a soak host and an SFU built with
+# go1.26.1 fault in pure Go code (Pion's NACK responder and mDNS cache) in 2
+# of 3 20-viewer runs of 20 s (golang/go#77975). GOTOOLCHAIN overrides.
+export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.27.5}"
 
 usage() {
   echo "Usage: $0 --endpoint <ws[s]://host:port/ws> --admin-password <password> [--admin-endpoint <http://host:port>] [--session-prefix <prefix>]"

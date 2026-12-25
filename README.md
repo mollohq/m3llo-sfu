@@ -83,6 +83,10 @@ password and no dev mode.
 | `SFU_SERVER_ID` | `sfu-01` | This instance's name, in `/health` and the logs |
 | `SFU_MAX_SESSIONS` | `500` | Most voice and stream sessions at once |
 | `SFU_MAX_PEERS_PER_SESSION` | `100` | Most people in one session |
+| `SFU_MAX_SOCKETS` | `10000` | Most signaling sockets at once. `0` turns it off |
+| `SFU_MAX_SOCKETS_PER_IP` | `256` | Most signaling sockets from one client address. `0` turns it off |
+| `SFU_MAX_SOCKETS_PER_USER` | `16` | Most signaling sockets, and so sessions, of one account. `0` turns it off |
+| `SFU_JOIN_TIMEOUT_S` | `10` | Seconds a signaling socket has to join a session before it is closed. `0` turns it off |
 | `SFU_PEERS` | | Comma-separated `host:port` admin addresses of sibling SFUs, for the admin API's instance view |
 | `SFU_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON lines on stdout |
 | `SFU_REJECT_LEGACY_AUDIO_DC` | `false` | `true` closes the `audio` DataChannel that older m3llo clients open (`01-SFU.md` section 5.3) |

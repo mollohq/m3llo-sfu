@@ -586,6 +586,7 @@ func (p *Peer) drainSignalingQueue() {
 func (p *Peer) writeSignaling(w signalingWrite) {
 	p.wsMu.Lock()
 	defer p.wsMu.Unlock()
+	defer recoverPeerPanic(p.logger, p, "signaling_writer")
 	if p.WS == nil {
 		return
 	}

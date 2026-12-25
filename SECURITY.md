@@ -30,7 +30,12 @@ The SFU fails closed, but a deployment still needs these:
   logs and client log bundles.
 - `SFU_TEST_PASSWORD` empty unless you run soaks or a canary against this
   instance. It travels in a query string.
-- `SFU_TRUSTED_PROXIES` only for proxies you run.
+- `SFU_TRUSTED_PROXIES` only for proxies you run. Behind a proxy, set it
+  to that proxy: without it every client has the proxy's address, and
+  `SFU_MAX_SOCKETS_PER_IP` caps them all together.
+- The socket caps and the join timeout left on (`SFU_MAX_SOCKETS`,
+  `SFU_MAX_SOCKETS_PER_IP`, `SFU_MAX_SOCKETS_PER_USER`, `SFU_JOIN_TIMEOUT_S`).
+  The defaults fit a crew of 50.
 - Signaling over TLS (`SFU_CERT_FILE` and `SFU_KEY_FILE`, or a reverse proxy).
 
 See [SELF-HOSTING.md](./SELF-HOSTING.md) and `01-SFU.md` section 7.
