@@ -37,6 +37,11 @@ SFU_PUBLIC_IP=127.0.0.1 SFU_ADMIN_PASSWORD=devpass SFU_TEST_PASSWORD=devpass \
 The soaks negotiate over UDP. If your Docker runtime does not pass UDP to
 containers cleanly, run the SFU natively for them.
 
+All soak clients come from one address. The SFU takes at most 256 sockets
+from one address (`SFU_MAX_SOCKETS_PER_IP`, 01-SFU.md section 4.3). For a
+soak or a capacity search above that, start the SFU with a higher value, or
+`0` for no cap.
+
 ## Voice soak / churn test
 
 Use the built-in soak harness to stress join/leave reconnect churn:
@@ -121,8 +126,8 @@ go run ./tools/voice-soak \
 - Pion clients do not use loopback ICE candidates. On Windows, start the SFU
   with `SFU_PUBLIC_IP` set to the LAN address for a local soak, not
   `127.0.0.1`.
-- On Windows, build the SFU with Go 1.26.2 or later, or with Go 1.24 as the
-  Dockerfile does. Go 1.26.0 and 1.26.1 corrupt memory in Windows overlapped
+- On Windows, do not build the SFU with Go 1.26.0 or 1.26.1 (`go.mod` asks
+  for 1.27.5, so a plain `go build` does not). They corrupt memory in Windows overlapped
   socket I/O (golang/go#77975): the SFU dies with `unexpected fault address`
   in Pion or runtime code, with the high 32 bits of a pointer replaced by 16
   or 28 (the IPv4 or IPv6 socket address length). A local churn soak shows it
@@ -220,7 +225,7 @@ Notes:
   already took.
 - `tools/stream-soak/run-1080-gate.sh` runs the 20 and 32 viewer campaign at 60 fps, the 32-viewer cases
   with `--sim-drop-pct 1 --sim-jitter-ms 8` and `--sim-drop-pct 3 --sim-jitter-ms 20`, and a 20-viewer
-  case with `--viewer-drop-pct 2`. It builds with `GOTOOLCHAIN=go1.24.9`, the Go of the Dockerfile (see the
+  case with `--viewer-drop-pct 2`. It builds with `GOTOOLCHAIN=go1.27.5`, the Go of `go.mod` and the Dockerfile (see the
   script).
 - Exit code is non-zero when video RX ratio, audio RX ratio, p95 latency, duplicate, queue-drop, viewer-leg repair, or admin-counter gates fail. `--min-rx-ratio` gates both RX ratios.
 
